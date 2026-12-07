@@ -41,7 +41,7 @@ def connect_px4(connection_string, source_system, timeout):
 def upload_mission(master, items, expected_mission_type = 0):
     if master is None or len(items) == 0:
         print("Not connect to PX4 or mission is empty")
-        master.close()
+        # master.close()
         return False
     total_timeout = 30
     step_timeout = 2
@@ -85,7 +85,7 @@ def upload_mission(master, items, expected_mission_type = 0):
         if msg.get_srcSystem() != master.target_system:
             continue
 
-        if msg.get_srcComponents() != master.target_components:
+        if msg.get_srcComponent() != master.target_component:
             continue
 
         if msg.mission_type != expected_mission_type:
@@ -153,7 +153,7 @@ def upload_mission(master, items, expected_mission_type = 0):
 
 
 
-def set_current_itmes(master, seq):
+def set_current_items(master, seq):
     if master is None:
         print("Not connected to PX4")
         return False
@@ -174,7 +174,7 @@ def set_current_itmes(master, seq):
         float("nan")
     )
 
-    deadline = time.monotonic + 5
+    deadline = time.monotonic() + 5
 
     ack_received = False
     current_seq = None
@@ -196,7 +196,7 @@ def set_current_itmes(master, seq):
 
         if msg is None:
             break
-        if msg.get_srcSystem !=master.target_system:
+        if msg.get_srcSystem() !=master.target_system:
             continue
         if msg.get_srcComponent() != master.target_component:
             continue
@@ -277,7 +277,7 @@ def set_flight_mode(master, mode):
                 return False
             ack_received = True
         elif msg_type == "HEARTBEAT":
-            current_mode = mavutil.mode_straing_v10(msg)
+            current_mode = mavutil.mode_string_v10(msg)
 
         if ack_received and current_mode == mode:
             print(f"Flight mode changed to {mode}")

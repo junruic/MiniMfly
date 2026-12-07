@@ -3,13 +3,13 @@ import time
 import json
 
 import rclpy
-from rclpy.ndoe import Node
+from rclpy.node import Node
 from std_msgs.msg import String
 
 
 class PayloadNode(Node):
     def __init__(self):
-        super().__init__("payload_ndoe")
+        super().__init__("payload_node")
 
         self.state = "IDLE"
 

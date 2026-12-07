@@ -6,7 +6,7 @@ from std_msgs.msg import String
 
 from pymavlink import mavutil
 
-from mavlink_helpers import connect_px4
+from mair_demo.mavlink_helpers import connect_px4
 
 import time
 

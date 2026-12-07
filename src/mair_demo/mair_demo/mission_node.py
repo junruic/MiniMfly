@@ -8,20 +8,21 @@ from std_msgs.msg import String
 
 from pymavlink import mavutil
 
-from mission_items import(
+from mair_demo.mission_items import(
     load_route,
     build_initial_mission,
     build_target_mission
 )
 
-from mavlink_helpers import(
+from mair_demo.mavlink_helpers import(
     connect_px4,
     upload_mission,
-    set_current_item,
+    set_current_items,
     set_flight_mode
 )
 
 def distance_m(lat1, lon1, lat2, lon2):
+    """Calculate the horizontal distance in meters between two geographic coordinates using the Haversine formula."""
     R = 6371000
 
     lat1 = math.radians(lat1)
@@ -33,64 +34,48 @@ def distance_m(lat1, lon1, lat2, lon2):
     dlat = lat2 - lat1
     dlon = lon2 - lon1
 
-    a = (
-        math.sin(dlat /2)**2
-        +math.cos(lat1)*math.cos(lat2)
-        *math.sin(dlon /2) **2
-    )
-
+    a = (math.sin(dlat /2)**2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon /2)**2)
+    
     a = min(1.0, max(0.0, a))
 
-    c = 2*math.asin(math.sqrt(a))
+    c = 2 * math.asin(math.sqrt(a))
 
     return R * c
 
 
-
-
-
-
-
 class MissionNode(Node):
     def __init__(self):
+        """
+        Initialize the mission node.
+
+        Reads the ROS 2 parameters, loads the route file, connects to PX4 over
+        MAVLink, creates the publishers and subscribers, and sets up the
+        mission state variables and the 1 Hz status timer.
+        """
         super().__init__("mission_node")
 
         self.declare_parameter("route_file", "route.json")
-
         self.declare_parameter("connection_string", "udpin:127.0.0.1:14551")
+        self.declare_parameter("source_system", 200) # System ID of this program (mission_node) on the MAVLink network.
 
-        self.declare_parameter("source_system", 200)
-
-        self.route_file = self.get_parameter(
-            "route_file"
-        ).value
-
-        connection_string = self.get_parameter(
-            "connection_string"
-        ).value
-
-        source_system = self.get_parameter(
-            "source_system"
-        ).value
-
-        self.state = "IDLE"
-
-        self.current_mission_kind = None
+        self.route_file = self.get_parameter("route_file").value
+        connection_string = self.get_parameter("connection_string").value
+        source_system = self.get_parameter("source_system").value
 
         self.route = load_route(self.route_file)
-
         if self.route is None:
             self.get_logger().error("Invalid route configuration")
 
+        # connect to PX4
         self.master = connect_px4(
             connection_string = connection_string,
             source_system = source_system,
             timeout = 5
         )
-
         if self.master is None:
             self.get_logger().error("Failed to connect to PX4")
 
+        # subscribe and publish topics
         self.telem_sub = self.create_subscription(
             String,
             "/telem",
@@ -114,32 +99,34 @@ class MissionNode(Node):
             10
         )
 
-        self.recent_telem = None
+        self.state = "IDLE"                     # current state in state machine
+        self.current_mission_kind = None        # mission A: 0 起飞 → 1~4 绕场 → 5 等待点悬停 → 6 降落
+                                                # mission B: 0 飞到目标 → 1 目标点悬停 → 2 回家 → 3 降落
+        
+        self.expected_total = None              # 任务应有的总步数（A7，B4），和飞控报告的总数对比，不一致就进入 ERROR_HOLD
+        self.wait_seq = None                    # 等待点的编号（A5），判断是否到达等待点
+        self.target_hold_seq = None             # 目标点悬停的编号（B1），判断是否到达目标
+        self.return_seq = None                  # 回家的编号（B2）
+        self.land_seq = None                    # 降落的编号（A6 或 B3），从 RETURNING 切到 LANDING
 
-        self.expected_total = None
 
-        self.wait_seq = None
-        self.target_hold_seq = None
-        self.return_seq = None
-        self.land_seq = None
+        self.recent_telem = None                # 最近一条 /telem 数据，start_target_mission 用它再确认飞机稳定在等待点
+        self.telem_received_time = None         # 收到那条数据的时间，超过 1 秒就算太旧，不执行目标任务
+        self.landed_time = None                 # TODO：claude和我说这个之后完全没用到？我查了一下好像整个mission node的code里确实只有这一次declaration，后面就没了
 
-        self.arrival_since = None
-        self.last_arrival_check = None
+        self.arrival_since = None               # 从什么时候开始连续满足到达条件，持续够 stable_seconds 才算到达；中途不满足就清空重来
+        self.last_arrival_check = None          # 上次满足条件的检查时间，如果间隔超过 1 秒，说明数据断过，重新计时
 
-        self.target_id = None
-        self.target = None
+        self.target_id = None                   # 当前目标的编号，发送 target_reached，并核对 drop_complete 是不是同一个目标
+        self.target = None                      # 当前目标的经纬度，判断是否到达目标
+        self.processed_targets = set()          # 已接受过的目标编号，拒绝重复目标（因为set可以保证没有重复的元素）
 
-        self.landed_time = None
-        self.telem_received_time = None
-
-        self.processed_targets = set()
-
-        self.enable_sitl_commands = False
-
+        self.enable_sitl_commands = False       # 安全开关，之后要改成True
         self.status_timer = self.create_timer(
             1.0,
             self.publish_status
-        )
+        )                                       # 每 1 秒调用一次 publish_status，把当前状态发到 /demo_status。payload_node 靠它判断能否发送目标，超过 3 秒没收到就不发
+
 
     def telemetry_callback(self, msg):
         try:
@@ -524,7 +511,7 @@ class MissionNode(Node):
         self.expected_total = len(items)
         self.current_mission_kind = "B"
 
-        if not set_current_item(self.master, 0):
+        if not set_current_items(self.master, 0):
             self.transition_to("ERROR_HOLD")
             return
         if not set_flight_mode(self.master, "MISSION"):
@@ -555,7 +542,7 @@ def main():
         if node.master is not None:
             node.master.close()
 
-        node.destroy_ndoe()
+        node.destroy_node()
 
         if rclpy.ok():
             rclpy.shutdown()
