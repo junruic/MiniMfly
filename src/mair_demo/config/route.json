@@ -1,0 +1,33 @@
+{
+    "home": {
+        "lat": null,
+        "lon": null
+    },
+    "perimeter": [
+        {
+            "lat": null,
+            "lon": null
+        },
+        {
+            "lat": null,
+            "lon": null
+        },
+        {
+            "lat": null,
+            "lon": null
+        },
+        {
+            "lat": null,
+            "lon": null
+        }
+    ],
+    "wait": {
+        "lat": null,
+        "lon": null
+    },
+    "takeoff_alt_m": null,
+    "mission_alt_m": null,
+    "arrival_radius_m": null,
+    "stable_seconds": null,
+    "drop_wait_seconds": 5
+}

@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+
+<package format="3">
+
+    <name>mair_demo</name>
+
+    <version>0.0.1</version>
+
+    <description>
+        Small scale test for MFly's flight system code at MAir
+    </description>
+
+    <maintainer email="jimchen080117@gmail.com">
+        Jim Chen
+    </maintainer>
+
+    <license>TODO</license>
+
+    <exec_depend>rclpy</exec_depend>
+    <exec_depend>std_msgs</exec_depend>
+
+    <export>
+        <build_type>ament_python</build_type>
+    </export>
+
+</package>
