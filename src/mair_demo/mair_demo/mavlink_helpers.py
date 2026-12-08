@@ -38,25 +38,32 @@ def connect_px4(connection_string, source_system, timeout):
 
 
 
-def upload_mission(master, items, expected_mission_type = 0):
+def upload_mission(master, items, expected_mission_type = 0, *, retry_initial_count = False):
     if master is None or len(items) == 0:
         print("Not connect to PX4 or mission is empty")
-        # master.close()
         return False
     total_timeout = 30
     step_timeout = 2
 
+    if not master.mavlink20():
+        print("Mission upload requires MAVLink 2.0")
+        return False
 
+    
     deadline = time.monotonic() + total_timeout
 
     sent = set()
 
-    master.mav.mission_count_send(
-        master.target_system,
-        master.target_component,
-        len(items),
-        expected_mission_type
-    )
+    count_retries = 2 if retry_initial_count else 0
+    def send_count():
+        master.mav.mission_count_send(
+            master.target_system,
+            master.target_component,
+            len(items),
+            expected_mission_type
+        )
+
+    send_count()
 
 
     while time.monotonic() < deadline:
@@ -75,7 +82,11 @@ def upload_mission(master, items, expected_mission_type = 0):
         )
 
         if msg is None:
-            print("timeout")
+            if not sent and count_retries > 0 and time.monotonic() < deadline:
+                count_retries -= 1
+                send_count()
+                continue
+            print("Mission upload timed out")
             return False
 
         msg_type = msg.get_type()

@@ -28,6 +28,5 @@
     "takeoff_alt_m": null,
     "mission_alt_m": null,
     "arrival_radius_m": null,
-    "stable_seconds": null,
-    "drop_wait_seconds": 5
+    "stable_seconds": null
 }

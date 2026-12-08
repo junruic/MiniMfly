@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import math
 import time
 import json
@@ -7,6 +8,10 @@ from rclpy.node import Node
 from std_msgs.msg import String
 
 from pymavlink import mavutil
+
+from pathlib import Path
+
+from ament_index_python.packages import get_package_share_directory
 
 from mair_demo.mission_items import(
     load_route,
@@ -54,8 +59,13 @@ class MissionNode(Node):
         """
         super().__init__("mission_node")
 
-        self.declare_parameter("route_file", "route.json")
-        self.declare_parameter("connection_string", "udpin:127.0.0.1:14551")
+        default_route_file = (
+            Path(get_package_share_directory("mair_demo"))
+            / "config"
+            / "route.json"
+        )
+        self.declare_parameter("route_file", str(default_route_file))
+        self.declare_parameter("connection_string", "udpin:127.0.0.1:14540")
         self.declare_parameter("source_system", 200) # System ID of this program (mission_node) on the MAVLink network.
 
         self.route_file = self.get_parameter("route_file").value
@@ -103,7 +113,8 @@ class MissionNode(Node):
         self.current_mission_kind = None        # mission A: 0 起飞 → 1~4 绕场 → 5 等待点悬停 → 6 降落
                                                 # mission B: 0 飞到目标 → 1 目标点悬停 → 2 回家 → 3 降落
         
-        self.expected_total = None              # 任务应有的总步数（A7，B4），和飞控报告的总数对比，不一致就进入 ERROR_HOLD
+        self.expected_total = None       
+        self.route_ack_time = None       # 任务应有的总步数（A7，B4），和飞控报告的总数对比，不一致就进入 ERROR
         self.wait_seq = None                    # 等待点的编号（A5），判断是否到达等待点
         self.target_hold_seq = None             # 目标点悬停的编号（B1），判断是否到达目标
         self.return_seq = None                  # 回家的编号（B2）
@@ -112,7 +123,6 @@ class MissionNode(Node):
 
         self.recent_telem = None                # 最近一条 /telem 数据，start_target_mission 用它再确认飞机稳定在等待点
         self.telem_received_time = None         # 收到那条数据的时间，超过 1 秒就算太旧，不执行目标任务
-        self.landed_time = None                 # TODO：claude和我说这个之后完全没用到？我查了一下好像整个mission node的code里确实只有这一次declaration，后面就没了
 
         self.arrival_since = None               # 从什么时候开始连续满足到达条件，持续够 stable_seconds 才算到达；中途不满足就清空重来
         self.last_arrival_check = None          # 上次满足条件的检查时间，如果间隔超过 1 秒，说明数据断过，重新计时
@@ -122,11 +132,10 @@ class MissionNode(Node):
         self.processed_targets = set()          # 已接受过的目标编号，拒绝重复目标（因为set可以保证没有重复的元素）
 
         self.enable_sitl_commands = False       # 安全开关，之后要改成True
-        self.status_timer = self.create_timer(
-            1.0,
-            self.publish_status
-        )                                       # 每 1 秒调用一次 publish_status，把当前状态发到 /demo_status。payload_node 靠它判断能否发送目标，超过 3 秒没收到就不发
 
+        self.route_upload_pool = ThreadPoolExecutor(max_workers=1) 
+        self.route_upload_job = None
+        self.status_timer = self.create_timer(1.0, self.status_tick)
 
     def telemetry_callback(self, msg):
         try:
@@ -172,6 +181,20 @@ class MissionNode(Node):
 
         if type(mission_seq) is not int:
             return
+
+        if self.state == "VERIFYING_ROUTE":
+            received_at = telem.get("mission_rx_monotonic_s")
+            if(
+                type(received_at) in (int, float)
+                and math.isfinite(received_at)
+                and received_at >= self.route_ack_time
+                and mission_total == self.expected_total
+            ):
+                self.route_ack_time = None
+                self.transition_to("ROUTE_READY")
+            return
+        
+
         if(
             self.expected_total is not None
             and mission_total not in (None, 0)
@@ -181,7 +204,7 @@ class MissionNode(Node):
                 "Unexpected mission total"
             )
 
-            self.transition_to("ERROR_HOLD")
+            self.transition_to("ERROR")
             return
 
         landed_age = telem.get("landed_age_s")
@@ -285,10 +308,17 @@ class MissionNode(Node):
                 build_initial_mission(self.route)
             )
 
-            self.get_logger().info(
-                f"Generated {len(items)} mission items"
+            if self.master is None:
+                self.get_logger().error("PX4 is not connected")
+                return
+            self.transition_to("UPLOADING_ROUTE")
+            future = self.route_upload_pool.submit(
+                upload_mission,
+                self.master,
+                items,
+                retry_initial_count = True
             )
-
+            self.route_upload_job =(future, items)
         elif(
             action =="target_approach"
             and self.state =="WAITING_TARGET"
@@ -326,8 +356,26 @@ class MissionNode(Node):
                 f"Ignore action {action} in state {self.state}"
             )
 
+    def status_tick(self):
+        if self.route_upload_job is not None:
+            future, items = self.route_upload_job
+            if future.done():
+                self.route_upload_job = None
+                try:
+                    success = future.result()
+                except Exception as exc:
+                    self.get_logger().error(f"Route upload failed: {exc}")
+                    success = False
+                self.handle_route_upload_result(success, items)
+                return
 
-
+        if self.state =="VERIFYING_ROUTE":
+            if time.monotonic() -self.route_ack_time > 5.0:
+                self.route_ack_time = None
+                self.transition_to("ERROR")
+                self.publish_status("Time out waiting for fresh mission telemetry")
+                return
+        self.publish_status()
     def publish_status(self, detail = ""):
         data = {
             "node": "mission_node",
@@ -351,7 +399,8 @@ class MissionNode(Node):
         )
 
         self.state = new_state
-
+        if new_state =="ERROR":
+            self.get_logger().error("Mission node entered ERROR state. Check the actual PX4 mode in QGC")
         self.arrival_since = None
         self.last_arrival_check = None
 
@@ -444,20 +493,16 @@ class MissionNode(Node):
         )
 
     def handle_route_upload_result(self, success, items):
-        if self.state != "IDLE":
+        if self.state != "UPLOADING_ROUTE":
             return
-        if success:
-            self.expected_total = len(items)
-            self.current_mission_kind = "A"
+        if not success:
+            self.transition_to("ERROR")
+            return
 
-            self.transition_to("ROUTE_READY")
-
-            self.publish_status(
-                "Mission A ready. Verify mission in QGC"
-            )
-
-        else:
-            self.transition_to("ERROR_HOLD")
+        self.expected_total = len(items)
+        self.current_mission_kind = "A"
+        self.route_ack_time = time.monotonic()
+        self.transition_to("VERIFYING_ROUTE")
 
     def start_target_mission(self, target_id, target):
         if not self.enable_sitl_commands:
@@ -486,7 +531,7 @@ class MissionNode(Node):
         self.transition_to("UPDATING_MISSION")
 
         if not set_flight_mode(self.master, "HOLD"):
-            self.transition_to("ERROR_HOLD")
+            self.transition_to("ERROR")
             return
 
         try:(
@@ -501,21 +546,21 @@ class MissionNode(Node):
 
         except ValueError as e:
             self.get_logger().error(str(e))
-            self.transition_to("ERROR_HOLD")
+            self.transition_to("ERROR")
             return
 
         if not upload_mission(self.master, items):
-            self.transition_to("ERROR_HOLD")
+            self.transition_to("ERROR")
             return
 
         self.expected_total = len(items)
         self.current_mission_kind = "B"
 
         if not set_current_items(self.master, 0):
-            self.transition_to("ERROR_HOLD")
+            self.transition_to("ERROR")
             return
         if not set_flight_mode(self.master, "MISSION"):
-            self.transition_to("ERROR_HOLD")
+            self.transition_to("ERROR")
             return
 
         self.target_id = target_id
@@ -540,6 +585,7 @@ def main():
         pass
     finally:
         if node.master is not None:
+            node.route_upload_pool.shutdown(wait=True, cancel_futures=True)
             node.master.close()
 
         node.destroy_node()

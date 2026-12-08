@@ -23,7 +23,6 @@ def load_route(file_path):
         "mission_alt_m",
         "arrival_radius_m",
         "stable_seconds",
-        "drop_wait_seconds"
     ]
 
     for field in required_fields:
@@ -44,7 +43,7 @@ def load_route(file_path):
     positions = [route["home"], route["wait"]] + perimeter
 
     for position in positions:
-        if "lat" not in position or "lon" not in position:
+        if not isinstance(position, dict) or "lat" not in position or "lon" not in position:
             print("Mission latitude or longitude")
             return None
 
@@ -73,7 +72,7 @@ def load_route(file_path):
         "mission_alt_m",
         "arrival_radius_m",
         "stable_seconds",
-        "drop_wait_seconds"
+
     ]
 
     for field in positive_fields:
@@ -151,7 +150,7 @@ def build_initial_mission(route):
                 lat = point["lat"],
                 lon = point["lon"],
                 alt = mission_alt,
-                params={}
+                params={"param4":math.nan}
             )
         )
 

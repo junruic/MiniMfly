@@ -52,129 +52,133 @@ class TelemetryNode(Node):
 
         self.recent={}
 
-        self.laster_warning_time = None
+        self.last_warning_time = None
         self.timer = self.create_timer(publish_interval, self.timer_callback)
         self.position_time = None
         self.mission_time = None
         self.heartbeat_time = None
+        self.landed_time = None
 
 
-def timer_callback(self):
-    if self.master is None:
+
+    def timer_callback(self):
+
+        if self.master is None:
+            now = time.monotonic()
+            if(
+                self.last_warning_time is None
+                or now - self.last_warning_time >=5
+            ):
+                self.get_logger().warning("Not connected to PX4")
+                self.last_warning_time = now
+
+            return
+        deadline = time.monotonic() + 0.01
+
+        while time.monotonic() < deadline:
+            msg = self.master.recv_match(
+                type=[
+                    "GLOBAL_POSITION_INT",
+                    "MISSION_CURRENT",
+                    "HEARTBEAT",
+                    "EXTENDED_SYS_STATE"
+                ],
+                blocking = False
+            )
+
+            if msg is None:
+                break
+            if msg.get_srcSystem() != self.master.target_system:
+                continue
+
+            msg_type = msg.get_type()
+
+            if msg_type =="GLOBAL_POSITION_INT":
+                self.recent["lat"] = msg.lat / 1e7
+                self.recent["lon"] = msg.lon / 1e7
+
+                self.recent["alt_m"] = msg.relative_alt /1e3
+
+                self.recent["vx_mps"] = msg.vx / 100
+                self.recent["vy_mps"] = msg.vy / 100
+                self.recent["vz_mps"] = msg.vz / 100
+
+                self.position_time = time.monotonic()
+
+            elif msg_type == "MISSION_CURRENT":
+                self.recent["mission_seq"] = msg.seq
+
+                if hasattr(msg, "total"):
+                    self.recent["mission_total"] = msg.total
+
+                if hasattr(msg, "mission_state"):
+                    self.recent["mission_state"] = msg.mission_state
+
+                self.mission_time = time.monotonic()
+
+            elif msg_type == "HEARTBEAT":
+                if msg.get_srcComponent() != self.master.target_component:
+                    continue
+
+                self.recent["mode"] = self.master.flightmode
+
+                self.heartbeat_time = time.monotonic()
+
+                self.recent["armed"] = bool(
+                    msg.base_mode
+                    & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED
+                )
+            elif msg_type == "EXTENDED_SYS_STATE":
+                if msg.get_srcComponent() != self.master.target_component:
+                    continue
+                self.recent["landed_state"] = msg.landed_state
+
+                self.landed_time = time.monotonic()
+
         now = time.monotonic()
 
-        if(
-            self.last_warning_time is None
-            or now - self.last_warning_time >=5
-        ):
-            self.get_logger().warning("Not connected to PX4")
-            self.last_warning_time = now
-
-        return
-    deadline = time.monotonic() + 0.01
-
-    while time.monotonic() < deadline:
-        msg = self.master.recv_match(
-            type=[
-                "GLOBAL_POSITION_INT",
-                "MISSION_CURRENT",
-                "HEARTBEAT",
-                "EXTENDED_SYS_STATE"
-            ],
-            blocking = False
+        position_age = (
+            now - self.position_time
+            if self.position_time is not None
+            else None
         )
 
-        if msg is None:
-            break
-        if msg.get_srcSystem() != self.master.target_system:
-            continue
+        mission_age = (
+            now - self.mission_time
+            if self.mission_time is not None
+            else None
+        )
 
-        msg_type = msg.get_type()
+        heartbeat_age = (
+            now - self.heartbeat_time
+            if self.heartbeat_time is not None
+            else None
+        )
 
-        if msg_type =="GLOBAL_POSITION_INT":
-            self.recent["lat"] = msg.lat / 1e7
-            self.recent["lon"] = msg.lon / 1e7
+        landed_age = (
+            now - self.landed_time
+            if self.landed_time is not None
+            else None
+        )
 
-            self.recent["alt_m"] = msg.relative_alt /1e3
-
-            self.recent["vx_mps"] = msg.vx / 100
-            self.recent["vy_mps"] = msg.vy / 100
-            self.recent["vz_mps"] = msg.vz / 100
-
-            self.position_time = time.monotonic()
-
-        elif msg_type == "MISSION_CURRENT":
-            self.recent["mission_seq"] = msg.seq
-
-            if hasattr(msg, "total"):
-                self.recent["mission_total"] = msg.total
-
-            if hasattr(msg, "mission_state"):
-                self.recent["mission_state"] = msg.mission_state
-
-            self.mission_time = time.monotonic()
-
-        elif msg_type == "HEARTBEAT":
-            if msg.get_srcComponent() != self.master.target_component:
-                continue
-
-            self.recent["mode"] = self.master.flightmode
-
-            self.heartbeat_time = time.monotonic()
-
-            self.recent["armed"] = bool(
-                msg.base_mode
-                & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED
-            )
-        elif msg_type == "EXTENDED_SYS_STATE":
-            if msg.get_srcComponent() != self.master.target_component:
-                continue
-            self.recent["landed_state"] = msg.landed_state
-
-            self.landed_time = time.monotonic()
+        stale = position_age is None or position_age > 1.0
 
 
-    position_age = (
-        now - self.position_time
-        if self.position_time is not None
-        else None
-    )
+        data = self.recent.copy()
 
-    mission_age = (
-        now - self.mission_time
-        if self.mission_time is not None
-        else None
-    )
+        data["position_age_s"] = position_age
+        data["mission_age_s"] = mission_age
+        data["mission_rx_monotonic_s"] = self.mission_time
+        data["heartbeat_age_s"] = heartbeat_age
+        data["landed_age_s"] = landed_age
 
-    heartbeat_age = (
-        now - self.heartbeat_time
-        if self.heartbeat_time is not None
-        else None
-    )
+        data["stale"] = stale
 
-    landed_age = (
-        now - self.landede_time
-        if self.landed_time is not None
-        else None
-    )
+        msg = String()
 
-    stale = position_age is None or position_age > 1.0
+        msg.data = json.dumps(data)
 
-
-    data = self.recent.copy()
-
-    data["position_age_s"] = position_age
-    data["mission_age_s"] = mission_age
-    data["heartbeat_age_s"] = heartbeat_age
-    data["landede_age_s"] = landed_age
-
-    data["stale"] = stale
-
-    msg = String()
-
-    msg.data = json.dumps(data)
-
-    self.publisher.publish(msg)
+        self.publisher.publish(msg)
 
 def main(args = None):
     rclpy.init(args = args)
@@ -188,7 +192,7 @@ def main(args = None):
         pass
 
     finally:
-        if node.master is None:
+        if node.master is not None:
             node.master.close()
         node.destroy_node()
 

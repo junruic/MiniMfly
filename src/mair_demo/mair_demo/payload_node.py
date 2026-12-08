@@ -14,7 +14,7 @@ class PayloadNode(Node):
         self.state = "IDLE"
 
         self.declare_parameter(
-            "drop_wait_seconds", 3.0
+            "drop_wait_seconds", 5.0
         )
 
         self.drop_wait_seconds = self.get_parameter(
@@ -155,6 +155,15 @@ class PayloadNode(Node):
         action = data.get("action")
 
         if(
+            action == "target_rejected"
+            and self.state == "FLYING"
+            and data.get("target_id") == self.current_target_id
+        ):
+            self.state = "FAILED"
+            self.publish_status("Target rejected")
+            return
+
+        if(
             action =="target_reached"
             and self.state =="FLYING"
             and data.get("target_id") == self.current_target_id
@@ -208,6 +217,10 @@ class PayloadNode(Node):
         self.mission_state = data.get("state")
 
         self.mission_state_time = time.monotonic()
+
+        if self.state =="FLYING" and self.mission_state == "ERROR":
+            self.state = "FAILED"
+            self.publish_status("Mission node reported error")
 
     def publish_status(self, detail = ""):
         data = {
