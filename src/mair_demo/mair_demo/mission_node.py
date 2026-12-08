@@ -12,6 +12,7 @@ from pymavlink import mavutil
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
+from mair_demo.target_area import target_in_bounds
 
 from mair_demo.mission_items import(
     load_route,
@@ -21,9 +22,11 @@ from mair_demo.mission_items import(
 
 from mair_demo.mavlink_helpers import(
     connect_px4,
-    upload_mission,
-    set_current_items,
-    set_flight_mode
+    upload_initial_mission,
+    set_flight_mode,
+    drain_connection,
+    hold_and_upload,
+    resume_return,
 )
 
 def distance_m(lat1, lon1, lat2, lon2):
@@ -67,6 +70,9 @@ class MissionNode(Node):
         self.declare_parameter("route_file", str(default_route_file))
         self.declare_parameter("connection_string", "udpin:127.0.0.1:14540")
         self.declare_parameter("source_system", 200) # System ID of this program (mission_node) on the MAVLink network.
+        self.declare_parameter("enable_sitl_commands", False)
+        self.declare_parameter("target_area_bounds", [0.0, 0.0, 0.0, 0.0])
+        self.target_area_bounds = tuple(self.get_parameter("target_area_bounds").value)
 
         self.route_file = self.get_parameter("route_file").value
         connection_string = self.get_parameter("connection_string").value
@@ -115,6 +121,8 @@ class MissionNode(Node):
         
         self.expected_total = None       
         self.route_ack_time = None       # 任务应有的总步数（A7，B4），和飞控报告的总数对比，不一致就进入 ERROR
+        self.mission_time_floor = None
+        self.error_detail = ""
         self.wait_seq = None                    # 等待点的编号（A5），判断是否到达等待点
         self.target_hold_seq = None             # 目标点悬停的编号（B1），判断是否到达目标
         self.return_seq = None                  # 回家的编号（B2）
@@ -131,7 +139,7 @@ class MissionNode(Node):
         self.target = None                      # 当前目标的经纬度，判断是否到达目标
         self.processed_targets = set()          # 已接受过的目标编号，拒绝重复目标（因为set可以保证没有重复的元素）
 
-        self.enable_sitl_commands = False       # 安全开关，之后要改成True
+        self.enable_sitl_commands = self.get_parameter("enable_sitl_commands").value
 
         self.route_upload_pool = ThreadPoolExecutor(max_workers=1) 
         self.route_upload_job = None
@@ -182,16 +190,37 @@ class MissionNode(Node):
         if type(mission_seq) is not int:
             return
 
-        if self.state == "VERIFYING_ROUTE":
-            received_at = telem.get("mission_rx_monotonic_s")
-            if(
-                type(received_at) in (int, float)
-                and math.isfinite(received_at)
-                and received_at >= self.route_ack_time
+        if self.state in (
+            "UPLOADING_ROUTE", "UPDATING_MISSION", "STARTING_TARGET",
+            "STARTING_RETURN", "HOLDING_ERROR", "ERROR_HOLD", "ERROR",
+        ):
+            return
+
+        received_at = telem.get("mission_rx_monotonic_s")
+        valid_timestamp = (
+            type(received_at) in (int, float) and math.isfinite(received_at)
+        )
+        if self.state in ("VERIFYING_ROUTE", "VERIFYING_TARGET"):
+            if not (
+                valid_timestamp and received_at >= self.route_ack_time
+                and type(mission_total) is int
                 and mission_total == self.expected_total
             ):
-                self.route_ack_time = None
+                return
+            if mission_seq != 0:
+                return
+            self.mission_time_floor = received_at
+            self.route_ack_time = None
+            if self.state == "VERIFYING_ROUTE":
                 self.transition_to("ROUTE_READY")
+            else:
+                self.transition_to("STARTING_TARGET")
+                self.submit_job("start_target", set_flight_mode, self.master, "MISSION")
+            return
+
+        if self.mission_time_floor is not None and (
+            not valid_timestamp or received_at < self.mission_time_floor
+        ):
             return
         
 
@@ -204,7 +233,7 @@ class MissionNode(Node):
                 "Unexpected mission total"
             )
 
-            self.transition_to("ERROR")
+            self.enter_error("Unexpected mission total")
             return
 
         landed_age = telem.get("landed_age_s")
@@ -297,7 +326,47 @@ class MissionNode(Node):
 
         action = data.get("action")
 
+        if action == "reset_error":
+            telem = self.recent_telem or {}
+            fresh = self.telem_received_time is not None and (
+                time.monotonic() - self.telem_received_time <= 1.0
+            )
+            for field in ("heartbeat_age_s", "landed_age_s"):
+                age = telem.get(field)
+                fresh = fresh and type(age) in (int, float) and 0 <= age <= 3.0
+            if (
+                self.state in ("ERROR", "ERROR_HOLD")
+                and self.route_upload_job is None and fresh
+                and telem.get("armed") is False
+                and telem.get("landed_state") == mavutil.mavlink.MAV_LANDED_STATE_ON_GROUND
+            ):
+                self.expected_total = None
+                self.current_mission_kind = None
+                self.route_ack_time = None
+                self.mission_time_floor = None
+                self.target_id = None
+                self.target = None
+                self.error_detail = ""
+                self.transition_to("IDLE")
+            else:
+                self.get_logger().warning("Reset requires fresh disarmed, on-ground telemetry")
+            return
+
         if action == "prepare_route" and self.state =="IDLE":
+            telem = self.recent_telem or {}
+            fresh = self.telem_received_time is not None and (
+                time.monotonic() - self.telem_received_time <= 1.0
+            )
+            for field in ("heartbeat_age_s", "landed_age_s"):
+                age = telem.get(field)
+                fresh = fresh and type(age) in (int, float) and 0 <= age <= 3.0
+            if not (
+                fresh and telem.get("armed") is False
+                and telem.get("landed_state") == mavutil.mavlink.MAV_LANDED_STATE_ON_GROUND
+            ):
+                self.get_logger().warning("prepare_route requires fresh disarmed, on-ground telemetry")
+                self.publish_status("Route preparation rejected: confirm fresh disarmed, on-ground telemetry")
+                return
             self.route = load_route(self.route_file)
 
             if self.route is None:
@@ -312,45 +381,25 @@ class MissionNode(Node):
                 self.get_logger().error("PX4 is not connected")
                 return
             self.transition_to("UPLOADING_ROUTE")
-            future = self.route_upload_pool.submit(
-                upload_mission,
+            self.submit_job(
+                "upload_route",
+                upload_initial_mission,
                 self.master,
                 items,
-                retry_initial_count = True
+                items = items
             )
-            self.route_upload_job =(future, items)
-        elif(
-            action =="target_approach"
-            and self.state =="WAITING_TARGET"
-        ):
-            target_id = data.get("target_id")
-            target = data.get("target")
-
-            if type(target_id) is not int:
-                self.get_logger().warning("Invalid target ID")
-                return
-
-            if target_id in self.processed_targets:
-                self.get_logger().warning("Duplicate target")
-                return
-            if not isinstance(target, dict):
-                self.get_logger().warning("Invalid target")
-                return
-            self.start_target_mission(
-                target_id,
-                target
-            )
+        elif action == "target_approach":
+            self.start_target_mission(data.get("target_id"), data.get("target"))
         elif(
             action == "drop_complete"
             and self.state == "HOLDING_TARGET"
         ):
-            if data.get("target_id") != self.target_id:
+            if type(data.get("target_id")) is not int or data["target_id"] != self.target_id:
                 self.get_logger().warning("Target ID mismatch")
                 return
 
-            self.get_logger().info(
-                "Simulated drop complete"
-            )
+            self.transition_to("STARTING_RETURN")
+            self.submit_job("return", resume_return, self.master, self.return_seq)
         else:
             self.get_logger().debug(
                 f"Ignore action {action} in state {self.state}"
@@ -358,28 +407,42 @@ class MissionNode(Node):
 
     def status_tick(self):
         if self.route_upload_job is not None:
-            future, items = self.route_upload_job
+            future, purpose, items = self.route_upload_job
             if future.done():
                 self.route_upload_job = None
                 try:
-                    success = future.result()
+                    success = bool(future.result())
                 except Exception as exc:
-                    self.get_logger().error(f"Route upload failed: {exc}")
+                    self.get_logger().error(f"MAVLink operation failed: {exc}")
                     success = False
-                self.handle_route_upload_result(success, items)
-                return
+                if purpose == "error_hold":
+                    self.transition_to("ERROR_HOLD" if success else "ERROR")
+                    self.publish_status(self.error_detail)
+                elif not success:
+                    self.enter_error(f"{purpose} failed")
+                elif purpose in ("upload_route", "upload_target"):
+                    self.handle_route_upload_result(success, items, purpose)
+                elif purpose == "start_target":
+                    self.transition_to("TARGET_FLYING")
+                    self.publish_event("target_started", self.target_id)
+                elif purpose == "return":
+                    self.transition_to("RETURNING")
 
-        if self.state =="VERIFYING_ROUTE":
-            if time.monotonic() -self.route_ack_time > 5.0:
-                self.route_ack_time = None
-                self.transition_to("ERROR")
-                self.publish_status("Time out waiting for fresh mission telemetry")
-                return
+        # The worker is the sole reader during a MAVLink transaction.
+        if self.route_upload_job is None:
+            try:
+                drain_connection(self.master)
+            except Exception as exc:
+                self.get_logger().warning(f"MAVLink idle receive failed: {exc}")
+        if self.state in ("VERIFYING_ROUTE", "VERIFYING_TARGET"):
+            if time.monotonic() - self.route_ack_time >= 5.0:
+                self.enter_error("Timed out waiting for fresh mission telemetry")
         self.publish_status()
     def publish_status(self, detail = ""):
         data = {
             "node": "mission_node",
             "state": self.state,
+            "target_id": self.target_id,
             "detail": detail
         }
 
@@ -401,8 +464,9 @@ class MissionNode(Node):
         self.state = new_state
         if new_state =="ERROR":
             self.get_logger().error("Mission node entered ERROR state. Check the actual PX4 mode in QGC")
-        self.arrival_since = None
-        self.last_arrival_check = None
+        if (old_state, new_state) != ("ROUTE_FLYING", "WAITING_TARGET"):
+            self.arrival_since = None
+            self.last_arrival_check = None
 
         self.publish_status(
             f"{old_state} -> {new_state}"
@@ -413,6 +477,10 @@ class MissionNode(Node):
             return False
         if telem.get("stale") is not False:
             self.arrival_since = None
+            return False
+        if telem.get("armed") is not True or telem.get("mode") not in ("MISSION", "AUTO.MISSION"):
+            self.arrival_since = None
+            self.last_arrival_check = None
             return False
         if telem.get("mission_seq") != expected_seq:
             self.arrival_since = None
@@ -492,87 +560,97 @@ class MissionNode(Node):
             now -self.arrival_since >= self.route["stable_seconds"]
         )
 
-    def handle_route_upload_result(self, success, items):
-        if self.state != "UPLOADING_ROUTE":
-            return
+    def handle_route_upload_result(self, success, items, purpose):
         if not success:
-            self.transition_to("ERROR")
+            self.enter_error(f"{purpose} failed")
             return
-
         self.expected_total = len(items)
-        self.current_mission_kind = "A"
+        self.current_mission_kind = "A" if purpose == "upload_route" else "B"
         self.route_ack_time = time.monotonic()
-        self.transition_to("VERIFYING_ROUTE")
+        self.mission_time_floor = None
+        self.transition_to("VERIFYING_ROUTE" if purpose == "upload_route" else "VERIFYING_TARGET")
 
     def start_target_mission(self, target_id, target):
-        if not self.enable_sitl_commands:
+        if type(target_id) is not int:
+            self.get_logger().warning("Invalid target ID")
             return
-
-        if self.state != "WAITING_TARGET":
-            return
-        if self.telem_received_time is None:
-            return
-
-        if time.monotonic() - self.telem_received_time > 1.0:
-            return
-
-        if not self.is_stable_arrival(
-            self.recent_telem,
-            self.route["wait"],
-            self.wait_seq
+        if target_id == self.target_id and target == self.target and self.state in (
+            "UPDATING_MISSION", "VERIFYING_TARGET", "STARTING_TARGET",
+            "TARGET_FLYING", "HOLDING_TARGET",
         ):
-            self.get_logger().warning("Wait position is not stable")
+            self.publish_event("target_accepted", target_id)
             return
 
+        reason = None
+        if self.state != "WAITING_TARGET":
+            reason = f"Mission is {self.state}"
+        elif not self.enable_sitl_commands:
+            reason = "SITL commands are disabled"
+        elif self.master is None:
+            reason = "PX4 is not connected"
+        elif target_id in self.processed_targets:
+            reason = "Target ID was already accepted"
+        elif not isinstance(target, dict):
+            reason = "Invalid target"
+        elif self.telem_received_time is None or time.monotonic() - self.telem_received_time > 1.0:
+            reason = "Telemetry is stale"
+        elif not self.is_stable_arrival(self.recent_telem, self.route["wait"], self.wait_seq):
+            reason = "Wait position is not stable"
+        if reason is not None:
+            self.publish_event("target_rejected", target_id, reason=reason)
+            return
+
+        try:
+            items, hold_seq, return_seq, land_seq = build_target_mission(self.route, target)
+        except ValueError as exc:
+            self.publish_event("target_rejected", target_id, reason=str(exc))
+            return
         if not self.target_in_approved_area(target):
-            self.get_logger().warning("Target are not approved")
-            return
-
-        self.transition_to("UPDATING_MISSION")
-
-        if not set_flight_mode(self.master, "HOLD"):
-            self.transition_to("ERROR")
-            return
-
-        try:(
-            items,
-            self.target_hold_seq,
-            self.return_seq,
-            self.land_seq
-        ) = build_target_mission(
-            self.route,
-            target
-        )
-
-        except ValueError as e:
-            self.get_logger().error(str(e))
-            self.transition_to("ERROR")
-            return
-
-        if not upload_mission(self.master, items):
-            self.transition_to("ERROR")
-            return
-
-        self.expected_total = len(items)
-        self.current_mission_kind = "B"
-
-        if not set_current_items(self.master, 0):
-            self.transition_to("ERROR")
-            return
-        if not set_flight_mode(self.master, "MISSION"):
-            self.transition_to("ERROR")
+            self.publish_event("target_rejected", target_id, reason="Target area not approved")
             return
 
         self.target_id = target_id
-        self.target = target
-
+        self.target = dict(target)
+        self.target_hold_seq = hold_seq
+        self.return_seq = return_seq
+        self.land_seq = land_seq
         self.processed_targets.add(target_id)
+        self.transition_to("UPDATING_MISSION")
+        self.submit_job("upload_target", hold_and_upload, self.master, items, items=items)
+        self.publish_event("target_accepted", target_id)
 
-        self.transition_to("TARGET_FLYING")
+    def enter_error(self, detail):
+        if self.state in ("HOLDING_ERROR", "ERROR_HOLD", "ERROR"):
+            return
+        self.error_detail = detail
+        self.route_ack_time = None
+        if self.target_id is not None:
+            self.publish_event("target_failed", self.target_id, reason=detail)
+        if self.master is None:
+            self.transition_to("ERROR")
+            return
+        self.transition_to("HOLDING_ERROR")
+        self.submit_job("error_hold", set_flight_mode, self.master, "HOLD")
 
     def target_in_approved_area(self, target):
-        #TODO: validate for MAir
-        return False
+        return target_in_bounds(target, self.target_area_bounds)
+
+    def submit_job(self, purpose, operation, *args, items =None):
+        if self.route_upload_job is not None:
+            raise RuntimeError("Another job is already in progress")
+
+        future = self.route_upload_pool.submit(operation, *args)
+        self.route_upload_job = (future, purpose, items)
+    def publish_event(self, action, target_id, **extra):
+        data = {
+            "action":action,
+            "target_id": target_id,
+            **extra
+        }
+
+        msg = String()
+        msg.data = json.dumps(data)
+        self.mission_pub.publish(msg)
 
 def main():
     rclpy.init()
@@ -584,8 +662,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        node.route_upload_pool.shutdown(wait=True, cancel_futures=True)
         if node.master is not None:
-            node.route_upload_pool.shutdown(wait=True, cancel_futures=True)
             node.master.close()
 
         node.destroy_node()

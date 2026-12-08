@@ -103,7 +103,7 @@ def make_item(seq, command, lat, lon, alt, params):
         "param1": params.get("param1", 0),#key, default value
         "param2": params.get("param2", 0),
         "param3": params.get("param3", 0),
-        "param4": params.get("param4", 0),
+        "param4": params.get("param4", math.nan),
         "x": lat,
         "y": lon,
         "z": alt
@@ -150,7 +150,7 @@ def build_initial_mission(route):
                 lat = point["lat"],
                 lon = point["lon"],
                 alt = mission_alt,
-                params={"param4":math.nan}
+                params={"param2": route["arrival_radius_m"], "param4": math.nan}
             )
         )
 
@@ -221,7 +221,7 @@ def build_target_mission(route, target):
             lat = lat,
             lon = lon,
             alt = mission_alt,
-            params = {}
+            params = {"param2": route["arrival_radius_m"]}
         )
     )
     items.append(
@@ -244,7 +244,7 @@ def build_target_mission(route, target):
             lat = home["lat"],
             lon = home["lon"],
             alt = mission_alt,
-            params = {}
+            params = {"param2": route["arrival_radius_m"]}
         )
     )
     return_seq = 2

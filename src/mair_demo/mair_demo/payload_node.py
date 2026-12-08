@@ -5,6 +5,7 @@ import json
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
+from mair_demo.target_area import target_in_bounds
 
 
 class PayloadNode(Node):
@@ -12,6 +13,8 @@ class PayloadNode(Node):
         super().__init__("payload_node")
 
         self.state = "IDLE"
+        self.declare_parameter("target_area_bounds", [0.0, 0.0, 0.0, 0.0])
+        self.target_area_bounds = tuple(self.get_parameter("target_area_bounds").value)
 
         self.declare_parameter(
             "drop_wait_seconds", 5.0
@@ -55,6 +58,8 @@ class PayloadNode(Node):
 
         self.mission_state = None
         self.mission_state_time = None
+        self.mission_target_id = None
+        self.request_sent_time = None
 
         self.current_target_id = None
         self.current_target = None
@@ -62,6 +67,7 @@ class PayloadNode(Node):
         self.processed_targets = set()
 
         self.drop_timer = None
+        self.request_timer = self.create_timer(0.5, self.check_request)
 
     def targets_callback(self, msg):
         try:
@@ -120,9 +126,8 @@ class PayloadNode(Node):
 
         self.current_target = target
 
-        self.processed_targets.add(target_id)
-
-        self.state = "FLYING"
+        self.state = "REQUESTING"
+        self.request_sent_time = time.monotonic()
 
         event = {
             "action":"target_approach",
@@ -139,8 +144,7 @@ class PayloadNode(Node):
         self.get_logger().info("Target request published")
 
     def target_in_approved_area(self, target):
-        #TODO: approved area validation
-        return False
+        return target_in_bounds(target, self.target_area_bounds)
 
 
     def mission_callback(self, msg):
@@ -148,36 +152,75 @@ class PayloadNode(Node):
             data = json.loads(msg.data)
         except ValueError:
             return
-
         if not isinstance(data, dict):
             return
-
-        action = data.get("action")
-
-        if(
-            action == "target_rejected"
-            and self.state == "FLYING"
-            and data.get("target_id") == self.current_target_id
-        ):
-            self.state = "FAILED"
-            self.publish_status("Target rejected")
+        target_id = data.get("target_id")
+        if type(target_id) is not int or target_id != self.current_target_id:
             return
-
-        if(
-            action =="target_reached"
-            and self.state =="FLYING"
-            and data.get("target_id") == self.current_target_id
+        action = data.get("action")
+        if action == "target_rejected" and self.state == "REQUESTING":
+            self.request_sent_time = None
+            self.current_target_id = None
+            self.current_target = None
+            self.state = "IDLE"
+            self.publish_status(data.get("reason", "Target rejected"))
+        elif action == "target_accepted":
+            self.accept_target()
+        elif action == "target_started":
+            self.accept_target()
+            if self.state == "ACCEPTED":
+                self.state = "FLYING"
+                self.publish_status("Target mission started")
+        elif action == "target_failed" and self.state in (
+            "REQUESTING", "ACCEPTED", "FLYING", "SIMULATED_DROP",
         ):
-            self.state = "SIMULATED_DROP"
+            self.fail_request(data.get("reason", "Target mission failed"))
+        elif action == "target_reached":
+            self.begin_drop()
 
-            self.drop_timer = self.create_timer(
-                self.drop_wait_seconds,
-                self.finish_drop
-            )
+    def accept_target(self):
+        if self.state == "REQUESTING":
+            self.processed_targets.add(self.current_target_id)
+            self.request_sent_time = None
+            self.state = "ACCEPTED"
+            self.publish_status("Target request accepted")
 
-            self.publish_status("Simulated drop in progress")
+    def begin_drop(self):
+        if self.state not in ("REQUESTING", "ACCEPTED", "FLYING"):
+            return
+        self.accept_target()
+        self.state = "SIMULATED_DROP"
+        self.drop_timer = self.create_timer(self.drop_wait_seconds, self.finish_drop)
+        self.publish_status("Simulated drop in progress")
+
+    def fail_request(self, reason):
+        self.request_sent_time = None
+        if self.drop_timer is not None:
+            self.drop_timer.cancel()
+            self.destroy_timer(self.drop_timer)
+            self.drop_timer = None
+        self.state = "FAILED"
+        self.publish_status(reason)
+
+    def check_request(self):
+        now = time.monotonic()
+        if self.state == "REQUESTING" and self.request_sent_time is not None:
+            if now - self.request_sent_time >= 5.0:
+                self.fail_request("Target acknowledgement timed out; inspect mission status")
+                return
+        if self.state in ("REQUESTING", "ACCEPTED", "FLYING", "SIMULATED_DROP"):
+            if self.mission_state_time is None or now - self.mission_state_time > 3.0:
+                self.fail_request("Mission status timed out")
     def finish_drop(self):
         if self.state != "SIMULATED_DROP":
+            return
+        if (
+            self.mission_state != "HOLDING_TARGET"
+            or self.mission_target_id != self.current_target_id
+            or self.mission_state_time is None
+            or time.monotonic() - self.mission_state_time > 3.0
+        ):
+            self.fail_request("Cannot confirm mission is holding this target")
             return
 
         if self.drop_timer is not None:
@@ -215,12 +258,29 @@ class PayloadNode(Node):
             return
 
         self.mission_state = data.get("state")
+        self.mission_target_id = data.get("target_id")
 
         self.mission_state_time = time.monotonic()
 
-        if self.state =="FLYING" and self.mission_state == "ERROR":
-            self.state = "FAILED"
-            self.publish_status("Mission node reported error")
+        if self.state in ("REQUESTING", "ACCEPTED", "FLYING", "SIMULATED_DROP"):
+            if self.mission_state in ("HOLDING_ERROR", "ERROR_HOLD", "ERROR"):
+                self.fail_request("Mission node reported error")
+            elif type(self.mission_target_id) is int and self.mission_target_id == self.current_target_id:
+                # Status is also an acknowledgement if the event was lost.
+                if self.mission_state in ("UPDATING_MISSION", "VERIFYING_TARGET", "STARTING_TARGET"):
+                    self.accept_target()
+                elif self.mission_state == "TARGET_FLYING":
+                    self.accept_target()
+                    if self.state == "ACCEPTED":
+                        self.state = "FLYING"
+                elif self.mission_state == "HOLDING_TARGET":
+                    self.begin_drop()
+        elif self.state == "FAILED" and self.mission_state == "IDLE" and self.mission_target_id is None:
+            # MissionNode only resets an error after confirming disarmed/on-ground.
+            self.current_target_id = None
+            self.current_target = None
+            self.state = "IDLE"
+            self.publish_status("Mission reset; ready for a new request")
 
     def publish_status(self, detail = ""):
         data = {
